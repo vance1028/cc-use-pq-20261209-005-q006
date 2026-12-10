@@ -21,7 +21,7 @@ class CaptureReader {
     this.onEvent = onEvent;
   }
 
-  push(chunk) {
+  async push(chunk) {
     requireEvidence(Buffer.isBuffer(chunk) || chunk instanceof Uint8Array, 'INPUT', 'Expected capture bytes');
     this.#length += chunk.length;
     requireEvidence(this.#length <= MAX_CAPTURE_BYTES, 'CAPTURE_SIZE', 'Capture exceeds its size limit');
@@ -51,7 +51,7 @@ class CaptureReader {
         frameTag(data).equals(tag), 'FRAME_DIGEST', 'Frame checksum does not match',
         { offset: this.#offset, seq: header.seq },
       );
-      this.#consume(header, data.subarray(FRAME_BYTES), bytes.subarray(cursor, end));
+      await this.#consume(header, data.subarray(FRAME_BYTES), bytes.subarray(cursor, end));
       this.#offset += end - cursor;
       cursor = end;
       if (this.#sealed) {
@@ -62,7 +62,7 @@ class CaptureReader {
     this.#pending = Buffer.from(bytes.subarray(cursor));
   }
 
-  #consume(header, payload, frameBytes) {
+  async #consume(header, payload, frameBytes) {
     const location = { offset: header.offset, seq: header.seq };
     requireEvidence(header.seq === this.#count + 1, 'SEQUENCE', 'Frame sequence is not contiguous', location);
     requireEvidence(header.time >= this.#lastTime, 'CLOCK', 'Capture clock moved backward', location);
@@ -79,7 +79,8 @@ class CaptureReader {
     requireEvidence(this.#count < MAX_EVENTS, 'EVENT_LIMIT', 'Capture contains too many frames', location);
     this.#count += 1;
     this.#transcript.update(frameBytes);
-    this.onEvent?.(event);
+    const outcome = this.onEvent?.(event);
+    if (outcome?.then) return outcome;
   }
 
   finish() {
@@ -99,7 +100,7 @@ class CaptureReader {
 
 export async function readCapture(chunks, { onHeader, onEvent } = {}) {
   const reader = new CaptureReader(onHeader, onEvent);
-  for await (const chunk of chunks) reader.push(chunk);
+  for await (const chunk of chunks) await reader.push(chunk);
   return reader.finish();
 }
 

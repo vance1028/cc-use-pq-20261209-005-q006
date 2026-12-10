@@ -41,23 +41,27 @@ function accumulate(group, call) {
   if (group.maximum === null || inclusive > group.maximum) group.maximum = inclusive;
 }
 
-export function projectMetrics(replay) {
-  const groups = new Map();
-  const counts = {
+// Incremental equivalent of projectMetrics: one call/diagnostic at a time,
+// without retaining the full call list.
+export class MetricAccumulator {
+  #groups = new Map();
+  #notices = new Map();
+  counts = {
     calls: 0,
     complete: 0,
     incomplete: 0,
     unresolved: 0,
     unresolvedComplete: 0,
   };
-  for (const call of replay.calls) {
-    const resolution = call.resolution;
-    counts.calls += 1;
-    counts[call.status === 'complete' ? 'complete' : 'incomplete'] += 1;
+
+  observeCall(call) {
+    const { resolution } = call;
+    this.counts.calls += 1;
+    this.counts[call.status === 'complete' ? 'complete' : 'incomplete'] += 1;
     if (resolution.status !== 'resolved') {
-      counts.unresolved += 1;
-      if (call.status === 'complete') counts.unresolvedComplete += 1;
-      continue;
+      this.counts.unresolved += 1;
+      if (call.status === 'complete') this.counts.unresolvedComplete += 1;
+      return;
     }
     const key = JSON.stringify([
       resolution.component,
@@ -66,35 +70,48 @@ export function projectMetrics(replay) {
       resolution.symbol.start,
       resolution.symbol.end,
     ]);
-    let group = groups.get(key);
+    let group = this.#groups.get(key);
     if (!group) {
       group = newMetric(resolution);
-      groups.set(key, group);
+      this.#groups.set(key, group);
     }
     accumulate(group, call);
   }
-  const metrics = [...groups.values()]
-    .sort(groupOrder)
-    .map(({ inclusive, exclusive, minimum, maximum, ...identity }) => ({
-      ...identity,
-      inclusiveNs: inclusive.toString(),
-      exclusiveNs: exclusive.toString(),
-      minInclusiveNs: minimum?.toString() ?? null,
-      maxInclusiveNs: maximum?.toString() ?? null,
-    }));
-  const notices = new Map();
-  for (const diagnostic of replay.diagnostics) {
-    notices.set(diagnostic.code, (notices.get(diagnostic.code) ?? 0) + 1);
+
+  notice(code) {
+    this.#notices.set(code, (this.#notices.get(code) ?? 0) + 1);
   }
+
+  metrics() {
+    return [...this.#groups.values()]
+      .sort(groupOrder)
+      .map(({ inclusive, exclusive, minimum, maximum, ...identity }) => ({
+        ...identity,
+        inclusiveNs: inclusive.toString(),
+        exclusiveNs: exclusive.toString(),
+        minInclusiveNs: minimum?.toString() ?? null,
+        maxInclusiveNs: maximum?.toString() ?? null,
+      }));
+  }
+
+  coverage() {
+    return {
+      state: this.#notices.size === 0 ? 'complete' : 'qualified',
+      notices: [...this.#notices].sort(([a], [b]) => ordered(a, b))
+        .map(([code, count]) => ({ code, count })),
+    };
+  }
+}
+
+export function projectMetrics(replay) {
+  const accumulator = new MetricAccumulator();
+  for (const call of replay.calls) accumulator.observeCall(call);
+  for (const diagnostic of replay.diagnostics) accumulator.notice(diagnostic.code);
   return {
     ...replay,
-    counts,
-    coverage: {
-      state: notices.size === 0 ? 'complete' : 'qualified',
-      notices: [...notices].sort(([a], [b]) => ordered(a, b))
-        .map(([code, count]) => ({ code, count })),
-    },
-    metrics,
+    counts: accumulator.counts,
+    coverage: accumulator.coverage(),
+    metrics: accumulator.metrics(),
   };
 }
 
@@ -139,7 +156,7 @@ function compareGroup(before, after, canCompare) {
   if (before.length > 1 || after.length > 1) return { status: 'ambiguous-identity' };
   if (!canCompare) return { status: 'evidence-limited' };
   if (!before.length) return { status: 'newly-observed' };
-  if (!after.length) return { status: 'no-longer-observed' };
+  if (!after.length) return { status: 'evidence-limited' };
   if (!before[0].complete || !after[0].complete) return { status: 'evidence-limited' };
   return {
     status: 'comparable',

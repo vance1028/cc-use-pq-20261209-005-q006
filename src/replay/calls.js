@@ -72,9 +72,18 @@ export class Replay {
   #lanes = new Map();
   #diagnostics = [];
   #calls = [];
+  #sink = null;
+  // Sink writes are async (disk spill). Replay logic stays synchronous while
+  // the promises generated while handling one event are collected here and
+  // awaited by the streaming driver, which is where backpressure is applied.
+  #pending = [];
 
-  constructor(artifacts) {
+  // Without a sink the replay keeps full arrays (used by tests and small
+  // in-memory reports). With a sink, finished calls and diagnostics are handed
+  // off immediately so their payloads do not accumulate in the heap.
+  constructor(artifacts, sink = null) {
     this.maps = new MapTimeline(artifacts);
+    this.#sink = sink;
   }
 
   #lane(id) {
@@ -88,11 +97,36 @@ export class Replay {
   }
 
   #diagnose(event, code, details = {}) {
-    this.#diagnostics.push({ code, seq: event.seq, lane: event.lane, ...details });
+    const diagnostic = { code, seq: event.seq, lane: event.lane, ...details };
+    if (this.#sink) {
+      const result = this.#sink.diagnostic(diagnostic);
+      if (result?.then) this.#pending.push(result);
+    } else {
+      this.#diagnostics.push(diagnostic);
+    }
+  }
+
+  #record(call) {
+    if (this.#sink) {
+      const result = this.#sink.call(call);
+      if (result?.then) this.#pending.push(result);
+    } else {
+      this.#calls.push(call);
+    }
+  }
+
+  // Awaits every spill write produced since the last flush, serializing the
+  // producer against disk backpressure without making replay logic async.
+  async flush() {
+    while (this.#pending.length) {
+      const batch = this.#pending;
+      this.#pending = [];
+      for (const promise of batch) await promise;
+    }
   }
 
   #interrupt(lane, event, reason) {
-    for (const call of lane.invalidate(event, reason)) this.#calls.push(call);
+    for (const call of lane.invalidate(event, reason)) this.#record(call);
   }
 
   #enter(lane, event) {
@@ -122,7 +156,7 @@ export class Replay {
       this.#interrupt(lane, event, 'broken-stack');
       return;
     }
-    this.#calls.push(lane.close(event));
+    this.#record(lane.close(event));
   }
 
   #loss(lane, event) {
@@ -173,16 +207,24 @@ export class Replay {
       this.#diagnose(event, 'open-at-seal', { count: lane.stack.length });
       this.#interrupt(lane, event, 'open-at-seal');
     }
+    const lanes = [...this.#lanes.values()].sort((a, b) => a.id - b.id).map(lane => ({
+      lane: lane.id,
+      lossEpochs: lane.epoch,
+      dropped: lane.lostFrames,
+    }));
+    if (this.#sink) {
+      return {
+        evidence: { ...evidence, lastNs: evidence.lastNs.toString() },
+        mappings: this.maps.records(),
+        lanes,
+      };
+    }
     return {
       evidence: { ...evidence, lastNs: evidence.lastNs.toString() },
       mappings: this.maps.records(),
       calls: this.#calls.sort((left, right) => left.entrySeq - right.entrySeq),
       diagnostics: this.#diagnostics,
-      lanes: [...this.#lanes.values()].sort((a, b) => a.id - b.id).map(lane => ({
-        lane: lane.id,
-        lossEpochs: lane.epoch,
-        dropped: lane.lostFrames,
-      })),
+      lanes,
     };
   }
 }

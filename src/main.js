@@ -4,7 +4,7 @@ import { messageFor, requireEvidence } from './errors.js';
 import { compare, ingest } from './lab.js';
 import { audit } from './report/audit.js';
 import { Archive } from './report/archive.js';
-import { pageOf, summaryOf } from './report/query.js';
+import { pageOf, pageOfSession, summaryOf, summaryOfSession } from './report/query.js';
 
 const HELP = [
   'Lensline archives and compares local ELF capture evidence.',
@@ -68,17 +68,38 @@ export async function run(args) {
     case 'list':
       return { sessions: await archive.list() };
     case 'show':
-      return summaryOf(await archive.read(options.session));
+      return show(archive, options.session);
     case 'read':
-      return pageOf(await archive.read(options.session), options.view, {
-        lane: optionalInteger(options, 'lane'),
-        after: optionalInteger(options, 'after'),
-        limit: optionalInteger(options, 'limit'),
-      });
+      return read(archive, options);
     case 'verify':
       return audit(archive, options.session, options);
     case 'compare':
       return compare(archive, options.baseline, options.candidate);
+  }
+}
+
+async function show(archive, session) {
+  const item = await archive.read(session);
+  try {
+    return item.format === 2 ? summaryOfSession(item) : summaryOf(item);
+  } finally {
+    if (item.format === 2) await item.close();
+  }
+}
+
+async function read(archive, options) {
+  const item = await archive.read(options.session);
+  try {
+    const paging = {
+      lane: optionalInteger(options, 'lane'),
+      after: optionalInteger(options, 'after'),
+      limit: optionalInteger(options, 'limit'),
+    };
+    return item.format === 2
+      ? pageOfSession(item, options.view, paging)
+      : pageOf(item, options.view, paging);
+  } finally {
+    if (item.format === 2) await item.close();
   }
 }
 
